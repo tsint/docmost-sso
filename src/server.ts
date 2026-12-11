@@ -248,14 +248,25 @@ export function buildApp(deps: Deps): FastifyInstance {
         deviceName: deviceName(req.headers['user-agent']),
         ipAddress: ip,
         sessionTtlMs: config.sessionTtlMs,
+        joinGroupNames: config.defaultGroupNames,
       });
     } catch (err) {
       if (err instanceof RefusedError) {
-        log({ event: 'signin', outcome: 'refused', reason: err.reason, email: admission.email, userId: err.userId, ip });
+        log({
+          event: 'signin',
+          outcome: 'refused',
+          reason: err.reason,
+          email: admission.email,
+          userId: err.userId,
+          ...(err.groupNames ? { groups: err.groupNames } : {}),
+          ip,
+        });
         const msg =
           err.reason === 'account_disabled'
             ? 'Your account has been deactivated. Ask a workspace admin to restore it.'
-            : 'The workspace is not set up yet. Ask an admin.';
+            : err.reason === 'no_target_group'
+              ? 'This account cannot be added to its groups. Ask a workspace admin to check the SSO group setup.'
+              : 'The workspace is not set up yet. Ask an admin.';
         return html(reply, 403, errorPage('Access denied', msg));
       }
       log({ event: 'signin', outcome: 'error', reason: 'database_error', email: admission.email, error: errSummary(err), ip });
@@ -275,6 +286,7 @@ export function buildApp(deps: Deps): FastifyInstance {
       userId: result.userId,
       sessionId: result.sessionId,
       created: result.created,
+      ...(result.groupsJoined.length ? { groups: result.groupsJoined } : {}),
       ip,
     });
     return reply.redirect(safeReturnTo(flow.returnTo, config.appUrl, config.defaultReturnTo), 302);

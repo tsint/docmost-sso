@@ -33,7 +33,7 @@ services:
 
   # ── SSO 网关 ──────────────────────────────────────────────────────────────
   docmost-sso:
-    image: ${DOCMOST_SSO_IMAGE:?set DOCMOST_SSO_IMAGE in .env, e.g. ghcr.io/postmaxin/docmost-sso:0.3}
+    image: ${DOCMOST_SSO_IMAGE:?set DOCMOST_SSO_IMAGE in .env, e.g. ghcr.io/tsint/docmost-sso:0.2}
     container_name: docmost-sso
     restart: unless-stopped
     # 注意：没有 ports。shim 只经 gateway 的 /sso/* 暴露。
@@ -51,6 +51,8 @@ services:
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
       # 允许任意邮箱域。若 IdP 已限定成员（如 GitLab 应用绑定 group），这项最省事。
       SSO_ALLOWED_DOMAINS: ${SSO_ALLOWED_DOMAINS:-*}
+      # 新建用户额外加入的组（按组名，逗号分隔）；留空＝只加默认组。
+      SSO_DEFAULT_GROUPS: ${SSO_DEFAULT_GROUPS:-}
       SSO_PROVIDER_NAME: ${SSO_PROVIDER_NAME:-GitLab}
 
       # 仅当 OIDC_ISSUER 是 http:// 时需要。

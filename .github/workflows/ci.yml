@@ -1,5 +1,5 @@
 # Tests on every push and pull request; on a vX.Y.Z tag, also publishes the
-# image to ghcr.io/postmaxin/docmost-sso (linux/amd64 + linux/arm64).
+# image to ghcr.io/tsint/docmost-sso (linux/amd64 + linux/arm64).
 # Actions are pinned to commit SHAs (tag in the trailing comment).
 name: ci
 

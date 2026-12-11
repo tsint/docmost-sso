@@ -46,6 +46,7 @@ async function main(): Promise<void> {
     appUrl: config.appUrl.origin,
     issuer: config.oidcIssuer,
     allowedDomains: config.allowedDomains,
+    defaultGroups: config.defaultGroupNames,
     passwordLogin: config.passwordLoginUrl !== null,
     port: config.port,
   });

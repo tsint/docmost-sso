@@ -65,12 +65,12 @@ async function api(path, authToken, body = {}) {
 
 /** Drive the full browser flow through the shim and the mock IdP. */
 async function ssoSignIn(claims, { redirect } = {}) {
-  // 1. Shim login page (no auto-redirect).
-  const loginUrl = `${BASE}/login${redirect ? `?redirect=${encodeURIComponent(redirect)}` : ''}`;
-  const l0 = await fetch(loginUrl, { redirect: 'manual' });
-  assert.equal(l0.status, 302, 'ALB-style /login redirect');
-  const l1 = await fetch(new URL(l0.headers.get('location'), BASE), { redirect: 'manual' });
-  assert.equal(l1.status, 200);
+  // 1. The shim's own sign-in page (no auto-redirect). `/login` belongs to
+  //    Docmost now: it renders the password form there, which is what the
+  //    password scenario above exercises.
+  const loginUrl = `${BASE}/sso/login${redirect ? `?redirect=${encodeURIComponent(redirect)}` : ''}`;
+  const l1 = await fetch(loginUrl, { redirect: 'manual' });
+  assert.equal(l1.status, 200, 'shim sign-in page');
   const page = await l1.text();
   const href = /href="(\/sso\/start[^"]*)"/.exec(page)?.[1]?.replace(/&amp;/g, '&');
   assert.ok(href, 'login page has a sign-in button');
@@ -184,6 +184,15 @@ async function main() {
 
   let newToken;
   const NEW = 'new.person@example.com';
+
+  // SSO_DEFAULT_GROUPS is set for this stack, so the group must exist before the
+  // first user-creating sign-in: an unresolvable name refuses sign-in by design
+  // (that is scenario b6). Created through Docmost's own API, as an admin would.
+  await scenario('(b0) the configured group exists (prerequisite)', async () => {
+    const grp = await api('/api/groups/create', adminToken, { name: 'Engineering' });
+    assert.equal(grp.status, 200, `group create: ${JSON.stringify(grp.body)}`);
+  });
+
   await scenario('(b) new @example.com user is created as member in the default group', async () => {
     const r = await ssoSignIn({ sub: 'np', email: NEW, email_verified: true, name: 'New Person' }, { redirect: '/settings/account/profile' });
     assert.equal(r.status, 302, r.body);
@@ -240,6 +249,49 @@ async function main() {
       assert.equal(byEmail['locale.xx@example.com'], 'en-US');
     } finally {
       await db.query('UPDATE workspaces SET settings = $1::jsonb', [original]);
+    }
+  });
+
+  await scenario('(b4) SSO_DEFAULT_GROUPS puts a new user into the named groups', async () => {
+    const r = await ssoSignIn({ sub: 'grp', email: 'grouped@example.com', email_verified: true, name: 'Grouped' });
+    assert.equal(r.status, 302, r.body);
+    const g = await db.query(
+      `SELECT g.name FROM group_users gu JOIN groups g ON g.id = gu.group_id
+        JOIN users u ON u.id = gu.user_id WHERE u.email = $1 ORDER BY g.name`,
+      ['grouped@example.com'],
+    );
+    assert.deepEqual(g.rows.map((x) => x.name), ['Engineering', 'Everyone']);
+  });
+
+  await scenario('(b5) an existing user is not moved by SSO_DEFAULT_GROUPS', async () => {
+    // Remove the membership an earlier sign-in granted, then sign in again: the
+    // shim must leave an existing user's groups alone.
+    await db.query(
+      `DELETE FROM group_users gu USING users u, groups g
+        WHERE gu.user_id = u.id AND gu.group_id = g.id
+          AND u.email = 'grouped@example.com' AND g.name = 'Engineering'`,
+    );
+    const r = await ssoSignIn({ sub: 'grp', email: 'grouped@example.com', email_verified: true });
+    assert.equal(r.status, 302, r.body);
+    const g = await db.query(
+      `SELECT g.name FROM group_users gu JOIN groups g ON g.id = gu.group_id
+        JOIN users u ON u.id = gu.user_id WHERE u.email = $1`,
+      ['grouped@example.com'],
+    );
+    assert.deepEqual(g.rows.map((x) => x.name), ['Everyone']);
+  });
+
+  await scenario('(b6) a missing SSO_DEFAULT_GROUPS group refuses sign-in and leaves no user', async () => {
+    await db.query(`UPDATE groups SET name = 'Engineering-Renamed' WHERE name = 'Engineering'`);
+    try {
+      const r = await ssoSignIn({ sub: 'grp2', email: 'nogroup@example.com', email_verified: true });
+      assert.equal(r.status, 403);
+      assert.equal(r.authToken, undefined);
+      assert.doesNotMatch(r.body, /Engineering/, 'the group name stays out of the page');
+      const left = await db.query('SELECT 1 FROM users WHERE email = $1', ['nogroup@example.com']);
+      assert.equal(left.rowCount, 0, 'the transaction rolled back');
+    } finally {
+      await db.query(`UPDATE groups SET name = 'Engineering' WHERE name = 'Engineering-Renamed'`);
     }
   });
 

@@ -16,6 +16,7 @@ function setup(
     dbReachable?: boolean;
     completeError?: unknown;
     passwordLoginPath?: string;
+    defaultGroups?: string;
   } = {},
 ) {
   const config = loadConfig({
@@ -28,6 +29,7 @@ function setup(
     SSO_ALLOWED_DOMAINS: 'example.com',
     SESSION_TTL: '7d',
     ...(over.passwordLoginPath !== undefined ? { PASSWORD_LOGIN_PATH: over.passwordLoginPath } : {}),
+    ...(over.defaultGroups !== undefined ? { SSO_DEFAULT_GROUPS: over.defaultGroups } : {}),
   });
   const logs: Record<string, unknown>[] = [];
   const signIns: SignInInput[] = [];
@@ -59,6 +61,7 @@ function setup(
           sessionId: 'sess-1',
           expiresAt: new Date(Date.now() + config.sessionTtlMs),
           created: true,
+          groupsJoined: ['Everyone', ...(input.joinGroupNames ?? [])],
         };
       },
       async checkSchema() {
@@ -196,6 +199,47 @@ test('callback: deactivated user is refused', async () => {
   assert.equal(res.statusCode, 403);
   assert.match(res.body, /deactivated/);
   assert.ok(!cookiesOf(res).some((c) => c.startsWith('authToken=')));
+});
+
+test('callback: SSO_DEFAULT_GROUPS is handed to the database layer', async () => {
+  // Contract between config, server and the DB layer: the shim must pass the
+  // configured names through, and only they (no invented defaults).
+  const { app, signIns } = setup({ defaultGroups: 'Engineering, Docs Team' });
+  const flow = await startFlow(app);
+  const res = await app.inject({ method: 'GET', url: '/sso/callback?code=c&state=st', headers: { cookie: flow } });
+  assert.equal(res.statusCode, 302);
+  assert.deepEqual(signIns[0]!.joinGroupNames, ['Engineering', 'Docs Team']);
+});
+
+test('callback: no SSO_DEFAULT_GROUPS means default-group-only, as before', async () => {
+  const { app, signIns } = setup();
+  const flow = await startFlow(app);
+  await app.inject({ method: 'GET', url: '/sso/callback?code=c&state=st', headers: { cookie: flow } });
+  assert.deepEqual(signIns[0]!.joinGroupNames, []);
+});
+
+test('callback: an unresolvable group refuses sign-in and names it in the log', async () => {
+  const { app, logs } = setup({
+    defaultGroups: 'Engineering',
+    signIn: async () => {
+      throw new RefusedError('no_target_group', undefined, ['Engineering']);
+    },
+  });
+  const flow = await startFlow(app);
+  const res = await app.inject({ method: 'GET', url: '/sso/callback?code=c&state=st', headers: { cookie: flow } });
+  assert.equal(res.statusCode, 403);
+  assert.doesNotMatch(res.body, /Engineering/, 'group names stay out of the browser');
+  assert.ok(!cookiesOf(res).some((c) => c.startsWith('authToken=')));
+  const line = logs.at(-1)!;
+  assert.equal(line.reason, 'no_target_group');
+  assert.deepEqual(line.groups, ['Engineering']);
+});
+
+test('callback: joined groups are logged on success', async () => {
+  const { app, logs } = setup({ defaultGroups: 'Engineering' });
+  const flow = await startFlow(app);
+  await app.inject({ method: 'GET', url: '/sso/callback?code=c&state=st', headers: { cookie: flow } });
+  assert.deepEqual(logs.at(-1)!.groups, ['Everyone', 'Engineering']);
 });
 
 test('healthz reports the migration and never gates on it', async () => {
@@ -370,6 +414,27 @@ test('PASSWORD_LOGIN_PATH must be a single segment under /sso/ and not a live ro
   for (const bad of ['/login', '/sso/', '/sso/a/b', 'https://evil.example/sso/password', '/sso/login', '/soo/password']) {
     assert.throws(() => loadConfig({ ...BASE_ENV, PASSWORD_LOGIN_PATH: bad }), /PASSWORD_LOGIN_PATH/, bad);
   }
+});
+
+test('SSO_DEFAULT_GROUPS lists extra groups for new users, defaulting to none', () => {
+  assert.deepEqual(loadConfig(BASE_ENV).defaultGroupNames, []);
+  assert.deepEqual(loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: '' }).defaultGroupNames, []);
+  assert.deepEqual(loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: '  ' }).defaultGroupNames, []);
+  assert.deepEqual(
+    loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: 'Engineering, Docs Team' }).defaultGroupNames,
+    ['Engineering', 'Docs Team'],
+  );
+  // Case is preserved: groups.name is matched exactly.
+  assert.deepEqual(loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: 'engineering' }).defaultGroupNames, [
+    'engineering',
+  ]);
+  // Duplicates collapse; order is kept.
+  assert.deepEqual(loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: 'A, A,B' }).defaultGroupNames, ['A', 'B']);
+});
+
+test('SSO_DEFAULT_GROUPS rejects names that cannot be group names', () => {
+  assert.throws(() => loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: 'a\u0000b' }), /control characters/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, SSO_DEFAULT_GROUPS: 'x'.repeat(101) }), /too long/);
 });
 
 test('DOCMOST_LOGIN_PATH must stay on our origin and out of the shim', () => {

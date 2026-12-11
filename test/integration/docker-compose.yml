@@ -68,6 +68,7 @@ services:
       OIDC_CLIENT_ID: docmost-sso-it
       OIDC_CLIENT_SECRET: not-a-real-secret
       SSO_ALLOWED_DOMAINS: example.com
+      SSO_DEFAULT_GROUPS: Engineering
       SSO_PROVIDER_NAME: Mock IdP
       PORT: "8080"
 

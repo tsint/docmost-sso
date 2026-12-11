@@ -28,6 +28,14 @@ export interface Config {
   oidcClientSecret: string;
   /** Lower-cased email domains allowed to sign in. */
   allowedDomains: string[];
+  /**
+   * Group names a newly created user is added to, in addition to the workspace's
+   * default group. Names are matched case-sensitively against `groups.name` in
+   * Docmost (its UI allows any casing, and `groups_name_workspace_id_unique` is
+   * case-sensitive too). Existing users are left alone: their group membership is
+   * an admin's business, not the shim's.
+   */
+  defaultGroupNames: string[];
   /** Session/JWT/cookie lifetime in milliseconds; must equal Docmost's JWT_TOKEN_EXPIRES_IN. */
   sessionTtlMs: number;
   port: number;
@@ -88,6 +96,37 @@ export function parseDuration(input: string): number {
 // local reverse proxy). The client IP is then the right-most X-Forwarded-For
 // entry that is not itself a trusted proxy, so client-supplied entries are ignored.
 export const DEFAULT_TRUST_PROXY = 'loopback,linklocal,uniquelocal';
+
+/**
+ * `SSO_DEFAULT_GROUPS`: comma-separated Docmost group names a *newly created*
+ * user joins, on top of the workspace's default group.
+ *
+ * Empty or absent means "default group only", which is the historical behaviour.
+ * Names are compared exactly as written (see `Config.defaultGroupNames`), so they
+ * are trimmed but not case-folded; a name containing a comma cannot be expressed,
+ * which is why commas are the only separator. Docmost enforces a unique
+ * (name, workspace) pair itself, so duplicates here are collapsed rather than
+ * rejected: `A,A` and `A` mean the same thing to an operator.
+ */
+export function parseDefaultGroups(v: string | undefined): string[] {
+  if (v === undefined || v.trim() === '') return [];
+  const names = v
+    .split(',')
+    .map((n) => n.trim())
+    .filter(Boolean);
+  if (names.length === 0) return [];
+  for (const name of names) {
+    // Docmost's group name column is a plain varchar with no documented limit,
+    // but its forms cap names well below this; reject obvious mistakes early.
+    if (name.length > 100) {
+      throw new Error(`SSO_DEFAULT_GROUPS: group name too long (${name.slice(0, 20)}...)`);
+    }
+    if (/\p{Cc}/u.test(name)) {
+      throw new Error('SSO_DEFAULT_GROUPS: group name contains control characters');
+    }
+  }
+  return [...new Set(names)];
+}
 
 function parseTrustProxy(v: string | undefined): boolean | string {
   if (v === undefined || v === '') return DEFAULT_TRUST_PROXY;
@@ -217,6 +256,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oidcClientId,
     oidcClientSecret,
     allowedDomains,
+    defaultGroupNames: parseDefaultGroups(env.SSO_DEFAULT_GROUPS),
     sessionTtlMs: parseDuration(ttlRaw),
     port,
     host: env.HOST ?? '0.0.0.0',

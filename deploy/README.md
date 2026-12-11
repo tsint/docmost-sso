@@ -34,20 +34,20 @@ CI 会发布到 GitHub Container Registry，直接用即可：
 
 ```sh
 # 在 .env 里
-DOCMOST_SSO_IMAGE=ghcr.io/postmaxin/docmost-sso:0.3
+DOCMOST_SSO_IMAGE=ghcr.io/tsint/docmost-sso:0.2
 ```
 
 ### 自己构建
 
 ```sh
 cd ..            # 回到仓库根目录（有 Dockerfile 的地方）
-docker build -t docmost-sso:0.9 .
+docker build -t docmost-sso:0.2 .
 ```
 
 然后 `.env` 里写本地标签：
 
 ```sh
-DOCMOST_SSO_IMAGE=docmost-sso:0.9
+DOCMOST_SSO_IMAGE=docmost-sso:0.2
 ```
 
 ### 推送到自己的私有仓库
@@ -55,18 +55,27 @@ DOCMOST_SSO_IMAGE=docmost-sso:0.9
 私有仓库地址只写在 `.env`，不写进 compose 文件：
 
 ```sh
-REGISTRY=harbor.example.com/library      # 换成你的
-TAG=0.9
+REGISTRY=harbor.example.com/library      # 换成你的仓库
+TAG=0.2
 
 docker login "$REGISTRY"
-docker tag docmost-sso:0.9 "$REGISTRY/docmost-sso:$TAG"
+docker tag docmost-sso:0.2 "$REGISTRY/docmost-sso:$TAG"
 docker push "$REGISTRY/docmost-sso:$TAG"
 ```
 
 ```sh
 # .env
-DOCMOST_SSO_IMAGE=harbor.example.com/library/docmost-sso:0.9
+DOCMOST_SSO_IMAGE=harbor.example.com/library/docmost-sso:0.2
 ```
+
+> **绝不覆盖已推送的 tag。** 每次构建用新 tag，推送前先确认目标 tag 不存在：
+>
+> ```sh
+> docker manifest inspect "$REGISTRY/docmost-sso:$TAG"   # 期望：no such manifest
+> ```
+>
+> 这件事可以在仓库侧强制：在 Harbor 给该仓库启用 immutable tag 规则，
+> 已存在的 tag 就无法被后续 push 覆盖。
 
 > **离线/内网构建注意**：仓库 `Dockerfile` 首行有 `# syntax=docker/dockerfile:1.7`，
 > BuildKit 会尝试去 Docker Hub 拉取前端镜像，内网会超时失败。这个 Dockerfile 并未
@@ -74,14 +83,14 @@ DOCMOST_SSO_IMAGE=harbor.example.com/library/docmost-sso:0.9
 >
 > ```sh
 > grep -v '^# syntax=docker/dockerfile' Dockerfile > /tmp/Dockerfile.nosyntax
-> docker build -t docmost-sso:0.9 -f /tmp/Dockerfile.nosyntax .
+> docker build -t docmost-sso:0.2 -f /tmp/Dockerfile.nosyntax .
 > ```
 >
 > 内网还需要能把基础镜像指向自己的代理，例如：
 >
 > ```sh
 > docker build --build-arg NODE_IMAGE=harbor.example.com/library/node:22-alpine \
->   -t docmost-sso:0.9 -f /tmp/Dockerfile.nosyntax .
+>   -t docmost-sso:0.2 -f /tmp/Dockerfile.nosyntax .
 > ```
 
 ### 多架构
@@ -117,7 +126,8 @@ docker compose logs -f docmost-sso
 ```sh
 curl -I  http://<host>:3000/api/health      # 200，来自 Docmost
 curl    http://<host>:3000/sso/healthz      # {"status":"ok","migration":"..."}
-curl -I  http://<host>:3000/login           # 200，Docmost 自己的登录页
+curl -I  http://<host>:3000/login           # 302 → /sso/login（顶层导航）
+curl -I  'http://<host>:3000/login?embed=1' # 200，内嵌的密码表单放行
 curl -s  http://<host>:3000/sso/login | grep -c 'class="seg"'   # 1，说明是带切换器的登录页
 ```
 
@@ -168,7 +178,7 @@ nginx 容器内 **也监听 3000**，主机映射写 `"${GATEWAY_PORT}:3000"`。
 验证端口没有丢：
 
 ```sh
-curl -sI -H 'Sec-Fetch-Dest: document' http://<host>:3000/login | grep -i location
+curl -sI http://<host>:3000/login | grep -i location
 # 必须是 http://<host>:3000/sso/login，而不是 http://<host>/sso/login
 ```
 
@@ -227,7 +237,7 @@ iframe 加载 `/login` 被跳回 `/sso/login`，再嵌 `/login`，无限自我�
 **深链接也会进 SSO**
 
 `/s/general/p/xxx` 这类深链接未登录时，Docmost 前端会跳 `/login`，同样被
-`Sec-Fetch-Dest: document` 规则导向 `/sso/login`，并带上 `?redirect=` 保留原目标。
+`/login` 的顶层导航规则导向 `/sso/login`，并带上 `?redirect=` 保留原目标。
 shim 会把它一路带到登录成功后，因此用户最终仍回到原页面。
 
 **内嵌依赖同源**

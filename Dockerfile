@@ -18,7 +18,7 @@ RUN npm run build && node --test 'dist/test/unit/**/*.test.js' \
  && npm prune --omit=dev --ignore-scripts
 
 FROM ${NODE_IMAGE}
-LABEL org.opencontainers.image.source="https://github.com/postmaxin/docmost-sso" \
+LABEL org.opencontainers.image.source="https://github.com/tsint/docmost-sso" \
       org.opencontainers.image.description="OIDC sign-in shim for self-hosted Docmost community edition" \
       org.opencontainers.image.licenses="MIT"
 ENV NODE_ENV=production PORT=8080

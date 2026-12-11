@@ -1,6 +1,6 @@
 {
   "name": "docmost-sso",
-  "version": "0.3.0",
+  "version": "0.2.0",
   "description": "OIDC sign-in shim for self-hosted Docmost community edition",
   "private": true,
   "license": "MIT",
@@ -31,7 +31,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/postmaxin/docmost-sso.git"
+    "url": "git+https://github.com/tsint/docmost-sso.git"
   },
-  "homepage": "https://github.com/postmaxin/docmost-sso"
+  "homepage": "https://github.com/tsint/docmost-sso"
 }

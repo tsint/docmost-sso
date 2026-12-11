@@ -29,8 +29,14 @@ const MIGRATION_TABLE = 'kysely_migration';
 
 export class RefusedError extends Error {
   constructor(
-    readonly reason: 'account_disabled' | 'no_workspace' | 'no_default_group',
+    readonly reason:
+      | 'account_disabled'
+      | 'no_workspace'
+      | 'no_default_group'
+      | 'no_target_group',
     readonly userId?: string,
+    /** For `no_target_group`: the names from SSO_DEFAULT_GROUPS that did not resolve. */
+    readonly groupNames?: readonly string[],
   ) {
     super(reason);
   }
@@ -91,6 +97,12 @@ export interface SignInInput {
   deviceName: string | null;
   ipAddress: string | null;
   sessionTtlMs: number;
+  /**
+   * Extra groups a *newly created* user joins, by `groups.name` (case-sensitive).
+   * The workspace's default group is always joined first and stays a hard
+   * requirement; this list is additional. Existing users are never moved.
+   */
+  joinGroupNames?: readonly string[];
 }
 
 export interface SignInResult {
@@ -100,6 +112,8 @@ export interface SignInResult {
   sessionId: string;
   expiresAt: Date;
   created: boolean;
+  /** Names of the groups a newly created user was added to; empty when reused. */
+  groupsJoined: string[];
 }
 
 /** Find or create the user and open a session, in one transaction. */
@@ -147,6 +161,7 @@ async function signInTx(
     let userId: string;
     let email: string;
     let created = false;
+    let groupsJoined: string[] = [];
     const user = existing.rows[0];
     if (user) {
       if (user.deactivated_at || user.deleted_at) {
@@ -159,16 +174,23 @@ async function signInTx(
         [userId, workspace.id],
       );
     } else {
-      const group = await client.query<{ id: string }>(
-        'SELECT id FROM groups WHERE is_default = true AND workspace_id = $1 LIMIT 1',
+      const group = await client.query<{ id: string; name: string }>(
+        'SELECT id, name FROM groups WHERE is_default = true AND workspace_id = $1 LIMIT 1',
         [workspace.id],
       );
-      const groupId = group.rows[0]?.id;
-      if (!groupId) throw new RefusedError('no_default_group');
+      const defaultGroup = group.rows[0];
+      if (!defaultGroup) throw new RefusedError('no_default_group');
+      const groupId = defaultGroup.id;
 
       const pageEditMode = defaultPageEditMode(workspace.settings);
       const settings = pageEditMode ? JSON.stringify({ preferences: { pageEditMode } }) : null;
       const name = input.name || input.email.split('@')[0]!.toLowerCase();
+
+      // Resolve every target group *before* inserting the user: a typo in
+      // SSO_DEFAULT_GROUPS should fail the whole sign-in with a clear reason,
+      // not silently drop the person into just the default group. Updates must
+      // never leave a half-written user behind, hence the pre-flight check.
+      const extraGroups = await resolveGroups(client, workspace.id, input.joinGroupNames ?? []);
 
       const ins = await client.query<{ id: string; email: string }>(
         `INSERT INTO users
@@ -184,6 +206,17 @@ async function signInTx(
         userId,
         groupId,
       ]);
+      groupsJoined = [defaultGroup.name];
+      for (const g of extraGroups) {
+        // ON CONFLICT DO NOTHING: the default group may also be named in
+        // SSO_DEFAULT_GROUPS, and Docmost allows one row per (group, user).
+        // Covering every constraint keeps this working across Docmost versions.
+        const added = await client.query(
+          'INSERT INTO group_users (user_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+          [userId, g.id],
+        );
+        if (added.rowCount) groupsJoined.push(g.name);
+      }
       created = true;
     }
 
@@ -203,6 +236,7 @@ async function signInTx(
       sessionId: sess.rows[0]!.id,
       expiresAt,
       created,
+      groupsJoined,
     };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => undefined);
@@ -210,6 +244,42 @@ async function signInTx(
   } finally {
     client.release();
   }
+}
+
+/**
+ * Look up the groups named in SSO_DEFAULT_GROUPS inside one workspace.
+ *
+ * Names are matched exactly (Docmost's `groups_name_workspace_id_unique` is
+ * case-sensitive, and the UI lets an admin pick any casing). A missing name is a
+ * configuration error, not something to paper over: the operator asked for this
+ * group, and a user silently landing in fewer groups is worse than a sign-in that
+ * says why it stopped. `deleted_at` is filtered because Docmost keeps soft-deleted
+ * groups around, and adding someone to one would be meaningless.
+ */
+async function resolveGroups(
+  client: pg.PoolClient,
+  workspaceId: string,
+  names: readonly string[],
+): Promise<Array<{ id: string; name: string }>> {
+  const wanted = [...new Set(names)];
+  if (wanted.length === 0) return [];
+
+  const found = await client.query<{ id: string; name: string; deleted_at: Date | null }>(
+    `SELECT id, name, deleted_at FROM groups
+      WHERE workspace_id = $1 AND name = ANY($2::text[])`,
+    [workspaceId, wanted],
+  );
+  const byName = new Map(
+    found.rows.filter((r) => !r.deleted_at).map((r) => [r.name, { id: r.id, name: r.name }]),
+  );
+
+  const missing = wanted.filter((n) => !byName.has(n));
+  if (missing.length > 0) {
+    // Never guess: the operator asked for these groups, so a sign-in that cannot
+    // honour them is refused with the names in the log (not in the response).
+    throw new RefusedError('no_target_group', undefined, missing);
+  }
+  return wanted.map((n) => byName.get(n)!);
 }
 
 function defaultPageEditMode(settings: unknown): 'read' | 'edit' | undefined {
