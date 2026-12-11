@@ -1,0 +1,127 @@
+# 完整部署栈：nginx 网关 + docmost-sso + Docmost + Postgres + Redis
+#
+# 拓扑（关键：shim 不直接对外暴露）：
+#
+#   浏览器 --:3000--> nginx --/sso/*--> docmost-sso:8080
+#                       \----其余---> docmost:3000
+#
+# 三个常见踩坑，这里都已规避：
+#   * shim 不能独占对外端口，否则整个站点只剩 /sso/*，访问 /home 会 404。
+#   * SESSION_TTL 必须等于 Docmost 的 JWT_TOKEN_EXPIRES_IN（都取自同一个变量）。
+#   * APP_SECRET 两个服务必须完全一致，且 >= 32 字符（shim 会强校验）。
+#
+# 所有镜像地址都走变量，不在本文件里写死任何私有仓库地址。
+# 变量说明见同目录 .env.example。
+#
+# 用法：
+#   cp .env.example .env && 编辑 .env
+#   docker compose up -d
+
+services:
+  # ── 统一入口 ──────────────────────────────────────────────────────────────
+  gateway:
+    image: ${NGINX_IMAGE:-nginx:1.28-alpine}
+    container_name: docmost-gateway
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-3000}:3000"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - docmost
+      - docmost-sso
+
+  # ── SSO 网关 ──────────────────────────────────────────────────────────────
+  docmost-sso:
+    image: ${DOCMOST_SSO_IMAGE:?set DOCMOST_SSO_IMAGE in .env, e.g. ghcr.io/postmaxin/docmost-sso:0.3}
+    container_name: docmost-sso
+    restart: unless-stopped
+    # 注意：没有 ports。shim 只经 gateway 的 /sso/* 暴露。
+    environment:
+      # 浏览器实际访问的地址（origin 会被解析出来），必须与 Docmost 的 APP_URL 相同。
+      APP_URL: ${APP_URL}
+      # 必须与 Docmost 的 APP_SECRET 完全一致；openssl rand -hex 32 生成。
+      APP_SECRET: ${APP_SECRET}
+      DATABASE_URL: postgresql://docmost:${PG_PASSWORD}@postgres:5432/docmost
+      # 必须等于 Docmost 的 JWT_TOKEN_EXPIRES_IN。带单位，不能是裸数字。
+      SESSION_TTL: ${SESSION_TTL:-7d}
+
+      OIDC_ISSUER: ${OIDC_ISSUER}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      # 允许任意邮箱域。若 IdP 已限定成员（如 GitLab 应用绑定 group），这项最省事。
+      SSO_ALLOWED_DOMAINS: ${SSO_ALLOWED_DOMAINS:-*}
+      SSO_PROVIDER_NAME: ${SSO_PROVIDER_NAME:-GitLab}
+
+      # 仅当 OIDC_ISSUER 是 http:// 时需要。
+      OIDC_ALLOW_INSECURE_ISSUER: ${OIDC_ALLOW_INSECURE_ISSUER:-false}
+
+      # 登录页的「密码」Tab。留空（PASSWORD_LOGIN_PATH=）则只提供 SSO。
+      PASSWORD_LOGIN_PATH: ${PASSWORD_LOGIN_PATH:-/sso/password}
+      # Docmost 自身的登录路由，一般不用改。
+      DOCMOST_LOGIN_PATH: ${DOCMOST_LOGIN_PATH:-/login}
+      SSO_DEFAULT_RETURN_TO: ${SSO_DEFAULT_RETURN_TO:-/home}
+
+      # gateway 位于 Docker 内网，需信任其 X-Forwarded-For。
+      TRUST_PROXY: ${TRUST_PROXY:-loopback,linklocal,uniquelocal}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      docmost:
+        condition: service_started
+
+  # ── Docmost ───────────────────────────────────────────────────────────────
+  docmost:
+    image: ${DOCMOST_IMAGE:-docmost/docmost:0.98.1}
+    container_name: docmost
+    restart: unless-stopped
+    # 没有 ports：只经 gateway 暴露。
+    environment:
+      APP_URL: ${APP_URL}
+      APP_SECRET: ${APP_SECRET}
+      DATABASE_URL: postgresql://docmost:${PG_PASSWORD}@postgres:5432/docmost
+      REDIS_URL: redis://redis:6379
+      # 与 docmost-sso 的 SESSION_TTL 保持一致。
+      JWT_TOKEN_EXPIRES_IN: ${SESSION_TTL:-7d}
+    volumes:
+      - docmost_data:/app/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── 依赖 ──────────────────────────────────────────────────────────────────
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:18}
+    container_name: docmost-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: docmost
+      POSTGRES_USER: docmost
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docmost -d docmost"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:8}
+    container_name: docmost-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  docmost_data:
+  postgres_data:
+  redis_data:

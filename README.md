@@ -10,9 +10,12 @@ normal Docmost session. They never get a Docmost password.
 It is an independent program: it contains no Docmost code and talks to
 Docmost only through its PostgreSQL database and its `authToken` cookie.
 
-> **Status:** tested against Docmost **v0.96.0**, **v0.97.0** and **v0.98.0**. The shim
-> refuses to serve sign-ins against any other database schema version (see
-> [Upgrading Docmost](#upgrading-docmost)).
+**中文文档：[README.zh-CN.md](README.zh-CN.md)** — 打包、部署与排错说明。
+
+> **Status:** tested against Docmost **v0.96.0** through **v0.98.1**. There is no
+> schema allow-list any more: the shim runs against whatever Docmost is deployed
+> and reports the migration it finds, so a Docmost point release cannot lock
+> people out (see [Upgrading Docmost](#upgrading-docmost)).
 
 ## How it works
 
@@ -23,11 +26,16 @@ browser ─> /sso/login ─> /sso/start ─> IdP ─> /sso/callback ─> 302 /ho
                                                      insert user_sessions row
 ```
 
-1. `GET /sso/login` shows a "Sign in with …" button. It never redirects on
+1. `GET /sso/login` shows a "Sign in with …" button, plus a link to Docmost's
+   own password form unless password sign-in is turned off. It never redirects on
    its own, so Docmost's logout (which goes to `/login`) does not sign the
    user straight back in. `?auto=1` skips the page. `?redirect=/path` (the
    parameter Docmost's own client uses; `returnTo` also works) is carried
    through the flow.
+2. `GET /sso/password` (configurable, see `PASSWORD_LOGIN_PATH`) sends the
+   browser to Docmost's own sign-in route so people can use an email and
+   password instead of the identity provider. The shim only redirects; the
+   password never touches it. `?redirect=` is forwarded the same way.
 2. `GET /sso/start` starts an authorization-code flow with PKCE. `state`,
    `nonce`, the PKCE verifier and the return path travel in a 10-minute,
    encrypted, `HttpOnly` cookie scoped to `/sso/`.
@@ -51,8 +59,10 @@ browser ─> /sso/login ─> /sso/start ─> IdP ─> /sso/callback ─> 302 /ho
    exact attributes and redirects to `/home` or the validated return path.
    Because the session is real, Docmost's logout, session list and
    revocation all work.
-5. `GET /sso/healthz` returns 200 when the database is reachable and its
-   newest Docmost migration is one the shim supports; 503 otherwise.
+5. `GET /sso/healthz` returns 200 when the database is reachable, naming the
+   newest Docmost migration it sees; 503 only when the database cannot be
+   reached. The migration name is reported for troubleshooting and never gates
+   sign-in.
 
 Each sign-in outcome is logged as one JSON line (email, user id, created or
 existing, refusal reason, client IP). Tokens, codes and secrets are never
@@ -95,14 +105,49 @@ For production, pin the digest too (`:0.3.0@sha256:…`). Then route
 
 ## Deployment
 
-Route `/sso/*` on Docmost's public origin to this service, and redirect
-`/login` to `/sso/login` (keeping the query string). The shim must share
+Route `/sso/*` on Docmost's public origin to this service. The shim must share
 Docmost's origin because the cookie it sets is Docmost's session cookie.
 Register `<APP_URL>/sso/callback` as the redirect URI at your IdP.
 
-Consider blocking Docmost's password endpoints (`/api/auth/login`,
-`/api/auth/forgot-password`, `/api/auth/password-reset`, `/api/auth/setup`)
-at the proxy for everyone except a break-glass network.
+**Password sign-in changes the `/login` rule.** The old advice — redirect
+`/login` to `/sso/login` — also catches the page Docmost renders its own password
+form on, so anyone who wants a password is bounced into SSO (or into a loop, if
+the shim also links back). Choose one of the two shapes below.
+
+*Let both methods work* (the shim hands the browser to Docmost's form):
+
+```nginx
+location /sso/ {
+    proxy_pass http://docmost-sso:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+# Everything else, including /login, goes to Docmost.
+location / {
+    proxy_pass http://docmost:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Signing out then lands on Docmost's `/login`, which renders the password form;
+`/sso/login` is still there for people who want the provider.
+
+*Force SSO* — keep the redirect **and** set `PASSWORD_LOGIN_PATH=` (empty), so
+the shim does not advertise a link that would bounce:
+
+```nginx
+location = /login {
+    return 302 /sso/login$is_args$args;
+}
+```
+
+To keep password sign-in for break-glass access only, leave the routing above
+alone and block Docmost's password *API* endpoints (`/api/auth/login`,
+`/api/auth/forgot-password`, `/api/auth/password-reset`, `/api/auth/setup`) at
+the proxy for everyone except a break-glass network.
 
 ### Configuration
 
@@ -118,6 +163,8 @@ at the proxy for everyone except a break-glass network.
 | `PORT` | no | Listen port, default `8080`. `HOST` defaults to `0.0.0.0`. |
 | `TRUST_PROXY` | no | Proxies whose `X-Forwarded-For` is trusted: comma-separated addresses, CIDRs or the presets `loopback`, `linklocal`, `uniquelocal`; or `true`/`false`. Default `loopback,linklocal,uniquelocal`. Used only for the session's IP address. |
 | `SSO_PROVIDER_NAME` | no | Button label, default `Google`. |
+| `PASSWORD_LOGIN_PATH` | no | Path (on this shim) that sends the browser to Docmost's password form. Must be one segment under `/sso/`; default `/sso/password`. Set it to empty (`PASSWORD_LOGIN_PATH=`) to offer SSO only. |
+| `DOCMOST_LOGIN_PATH` | no | Docmost's own sign-in route, default `/login`. Change it only if you mount Docmost under a different path. |
 | `SSO_DEFAULT_RETURN_TO` | no | Where people land after signing in when they weren't heading to a specific page. A same-origin path, default `/home`. |
 | `OIDC_ALLOW_INSECURE_ISSUER` | no | `true` allows an `http://` issuer. Tests only. |
 
@@ -150,18 +197,26 @@ UPDATE users SET role = 'admin' WHERE email = 'someone@example.com';
 
 ## Upgrading Docmost
 
-The shim writes Docmost's tables directly, so a Docmost upgrade is a
-deliberate step:
+The shim writes Docmost's tables directly, so a Docmost upgrade is still worth
+checking, but it no longer breaks sign-in on its own:
 
 1. Bump the Docmost image in `test/integration/docker-compose.yml`.
 2. Run the integration test (below). Read the new migrations for changes to
    `users`, `groups`, `group_users`, `user_sessions` and `workspaces`, and to
    Docmost's sign-up, session and JWT code.
-3. Add the new newest migration name to `SUPPORTED_MIGRATIONS` in
-   `src/docmost.ts`.
 
-Until then `/sso/healthz` returns 503 and sign-in shows "temporarily
-unavailable"; existing Docmost sessions keep working.
+There is no allow-list to update. `/sso/healthz` reports the newest migration it
+finds so you can confirm what a deployment is actually running; it returns 503
+only when the database is unreachable, never because the schema is newer than
+the shim.
+
+That is a deliberate trade-off: the shim had pinned the newest migration name,
+so every Docmost point release refused all sign-ins until a matching shim
+release shipped. v0.98.1 is the worked example — its four new migrations only
+touch `oauth_tokens`, `base_row_links`, `spaces` and `attachments`, while the
+columns the shim uses were untouched. If a future migration *does* change a
+column the shim writes, that shows up in the integration test, not as a silent
+lockout.
 
 ## Development
 
