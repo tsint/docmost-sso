@@ -12,7 +12,7 @@ import type { IdClaims } from './claims.js';
 import { causeCode, isNetworkFailure } from './idp-fetch.js';
 import { errorPage, loginPage } from './pages.js';
 import { safeReturnTo } from './return-to.js';
-import { AUTH_COOKIE, authCookieAttributes, signAccessToken } from './token.js';
+import { AUTH_COOKIE, authCookieAttributes, isSignedIn, signAccessToken } from './token.js';
 
 export interface Deps {
   config: Config;
@@ -43,27 +43,39 @@ export function buildApp(deps: Deps): FastifyInstance {
   });
   void app.register(cookie);
 
-  // Schema guard, cached briefly so sign-in doesn't hit the DB twice per request.
+  // Schema status is reported (health, logs) but never gates sign-in: pinning
+  // the newest Docmost migration name meant every point release refused sign-in.
+  // Cached briefly so a request doesn't hit the database twice.
   let schemaCache: { at: number; status: SchemaStatus } | undefined;
-  async function schemaOk(): Promise<SchemaStatus> {
+  async function schemaStatus(): Promise<SchemaStatus> {
     const now = Date.now();
-    if (schemaCache && schemaCache.status.ok && now - schemaCache.at < SCHEMA_CACHE_MS) {
-      return schemaCache.status;
-    }
+    if (schemaCache && now - schemaCache.at < SCHEMA_CACHE_MS) return schemaCache.status;
     const status = await db.checkSchema();
     schemaCache = { at: now, status };
     return status;
   }
 
+  // frame-src falls back to default-src, so an embedded Docmost login form would
+  // be blocked by our own CSP. Only the sign-in page relaxes it, and only to
+  // same-origin; 'unsafe-inline' is for the tab/iframe script on that one page.
+  const BASE_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+  const LOGIN_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+  // Set by routes that legitimately frame another part of the site (the sign-in
+  // page's password tab). Those responses must not carry X-Frame-Options: DENY:
+  // although DENY only governs who may frame *us*, some browsers refuse to render
+  // a document's own child frames when the parent sends it, leaving the user with
+  // a blocked placeholder instead of the embedded form.
+  const FRAMES_OTHERS = Symbol('frames-others');
+
   app.addHook('onSend', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'no-referrer');
-    reply.header('X-Frame-Options', 'DENY');
-    reply.header(
-      'Content-Security-Policy',
-      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-    );
+    if (!(reply.request as unknown as Record<symbol, unknown>)[FRAMES_OTHERS]) {
+      reply.header('X-Frame-Options', 'DENY');
+    }
+    reply.header('Content-Security-Policy', reply.getHeader('Content-Security-Policy') ?? BASE_CSP);
   });
 
   function html(reply: FastifyReply, status: number, body: string) {
@@ -92,16 +104,78 @@ export function buildApp(deps: Deps): FastifyInstance {
   app.get('/sso/login', async (req, reply) => {
     const q = req.query as Record<string, unknown>;
     const returnTo = requestedReturnTo(q);
+
+    // Already signed in? Do not show a sign-in page at all. Someone with a valid
+    // authToken who lands here (a stale bookmark, or the logout link) would
+    // otherwise get Docmost's app rendered inside the password frame — the page
+    // looks broken because the frame is showing the workspace, not a form.
+    if (q.logout !== '1' && (await isSignedIn(req.cookies[AUTH_COOKIE], config.appSecret))) {
+      return reply.redirect(returnTo, 302);
+    }
+
     if (q.auto === '1') return reply.redirect(startHref(returnTo), 302);
     const notice = q.logout === '1' ? 'You have been signed out.' : undefined;
-    return html(reply, 200, loginPage(startHref(returnTo), config.providerName, notice));
+
+    // Embed Docmost's own form (the "password" tab) when same-origin: that is
+    // what makes the frame loadable (Docmost sends X-Frame-Options: SAMEORIGIN)
+    // and readable enough to notice the sign-in finished.
+    //
+    // `?embed=1` is what tells the reverse proxy this request comes from our own
+    // iframe and must be served by Docmost, not redirected to /sso/login. A URL
+    // marker is used because request headers proved unreliable: the proxy's
+    // Sec-Fetch-Dest rule only matched the exact value "iframe", so any browser
+    // sending empty/frame/nothing made the frame redirect to the sign-in page and
+    // embed itself recursively until the browser showed a blocked placeholder.
+    const embed = config.passwordLoginUrl
+      ? new URL(config.docmostLoginPath, config.appUrl)
+      : null;
+    let passwordEmbedSrc: string | null = null;
+    if (embed) {
+      const u = new URL(embed.pathname, config.appUrl);
+      u.searchParams.set('embed', '1');
+      passwordEmbedSrc = u.pathname + u.search;
+    }
+
+    reply.header('Content-Security-Policy', LOGIN_CSP);
+    // Mark this response as one that frames Docmost's own form, so the onSend
+    // hook skips X-Frame-Options. Its embedding is still banned by
+    // frame-ancestors 'none', which is the header that actually applies to us.
+    (reply.request as unknown as Record<symbol, unknown>)[FRAMES_OTHERS] = true;
+    return html(
+      reply,
+      200,
+      loginPage({
+        startHref: startHref(returnTo),
+        providerName: config.providerName,
+        notice,
+        passwordEmbedSrc,
+        passwordHref: config.passwordLoginUrl,
+      }),
+    );
   });
+
+  // Password sign-in: hand the browser to Docmost's own form. The shim never
+  // sees the password; it just stops being the thing that turns every visit to
+  // /login into an SSO redirect. `redirect` is carried as `?redirect=` because
+  // that is the parameter Docmost's client reads.
+  if (config.passwordLoginUrl) {
+    app.get(config.passwordLoginUrl, async (req, reply) => {
+      const q = req.query as Record<string, unknown>;
+      const returnTo = requestedReturnTo(q);
+      const target = new URL(config.docmostLoginPath, config.appUrl);
+      if (returnTo !== config.defaultReturnTo) target.searchParams.set('redirect', returnTo);
+      log({ event: 'password_login', redirect: returnTo, ip: clientIp(req.ip) });
+      return reply.redirect(target.pathname + target.search, 302);
+    });
+  }
 
   app.get('/sso/start', async (req, reply) => {
     const returnTo = requestedReturnTo(req.query as Record<string, unknown>);
-    const schema = await schemaOk();
+    // Not a version guard: this only stops a flow whose callback could not
+    // complete because the database is down. Any schema version is accepted.
+    const schema = await schemaStatus();
     if (!schema.ok) {
-      log({ event: 'signin', outcome: 'error', reason: 'schema_unsupported', migration: schema.migration });
+      log({ event: 'signin', outcome: 'error', reason: 'database_unavailable', error: schema.error });
       return unavailable(reply);
     }
     let begun: { url: URL; flow: FlowState };
@@ -166,12 +240,6 @@ export function buildApp(deps: Deps): FastifyInstance {
       return html(reply, 403, errorPage('Access denied', refusalMessage(admission.reason, config.allowedDomains)));
     }
 
-    const schema = await schemaOk();
-    if (!schema.ok) {
-      log({ event: 'signin', outcome: 'error', reason: 'schema_unsupported', email: admission.email, migration: schema.migration });
-      return unavailable(reply);
-    }
-
     let result: SignInResult;
     try {
       result = await db.signIn({
@@ -213,10 +281,12 @@ export function buildApp(deps: Deps): FastifyInstance {
   });
 
   app.get('/sso/healthz', async (_req, reply) => {
+    // Bypasses the cache on purpose: a health check should reflect the database
+    // now, not up to 30s ago, so a recovered database stops reporting 503 promptly.
     const status = await db.checkSchema();
     schemaCache = { at: Date.now(), status };
     if (status.ok) return reply.code(200).send({ status: 'ok', migration: status.migration });
-    return reply.code(503).send({ status: 'unavailable', error: status.error, migration: status.migration });
+    return reply.code(503).send({ status: 'unavailable', error: status.error });
   });
 
   app.setNotFoundHandler((_req, reply) => html(reply, 404, errorPage('Not found', 'There is nothing here.')));

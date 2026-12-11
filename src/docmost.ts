@@ -1,6 +1,6 @@
 // Everything the shim writes to or reads from Docmost's database.
 //
-// The behaviour mirrors Docmost v0.98.0 (reimplemented, not copied):
+// The behaviour mirrors Docmost v0.98.x (reimplemented, not copied):
 //  - new user = SignupService.signup: users row (lower-cased email, bcrypt
 //    password hash, locale = the workspace's default locale if it is a supported
 //    one, else en-US, last_login_at now, the workspace's default page edit mode
@@ -17,25 +17,6 @@ import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import pg from 'pg';
 import { parse as parseConnectionString } from 'pg-connection-string';
-
-/**
- * Newest Kysely migration names the shim has been tested against. A Docmost
- * upgrade that adds a migration makes the shim refuse to serve until the new
- * version has been tested and its newest migration added here.
- */
-export const SUPPORTED_MIGRATIONS: ReadonlySet<string> = new Set([
-  // Docmost v0.96.0
-  '20260904T171920-public-spaces',
-  // Docmost v0.97.0. The migration only adds `integrations` and
-  // `integration_connections`; v0.97.0's sign-up, session and group code differs
-  // from v0.96.0's only by websocket disconnects on revoke.
-  '20260905T126412-integrations',
-  // Docmost v0.98.0. Eleven migrations, none touching `users`, `groups`,
-  // `group_users`, `user_sessions` or `workspaces`' columns the shim uses. The
-  // only sign-up change is that new users get the workspace's `defaultLocale`
-  // setting as their locale; session, JWT and login code are unchanged.
-  '20261118T230128-base-forms-calendar',
-]);
 
 /** Docmost's SUPPORTED_LOCALES (workspace.constants.ts, v0.98.0). */
 const SUPPORTED_LOCALES: ReadonlySet<string> = new Set([
@@ -74,17 +55,25 @@ export function createPool(databaseUrl: string): pg.Pool {
 }
 
 export type SchemaStatus =
-  | { ok: true; migration: string }
-  | { ok: false; migration: string | null; error: string };
+  | { ok: true; migration: string | null }
+  | { ok: false; migration: null; error: string };
 
+/**
+ * Report the Docmost schema the database is on.
+ *
+ * This deliberately does NOT gate on a list of known migration names. The shim
+ * writes a small, stable set of columns; pinning the newest migration name made
+ * every Docmost point release (e.g. 0.98.1, whose migrations only touch
+ * `oauth_tokens`, `base_row_links`, `spaces` and `attachments`) refuse all
+ * sign-ins until a new shim release shipped. The check now only reports whether
+ * the database answers and which migration it is on, for logs and /sso/healthz.
+ */
 export async function checkSchema(pool: pg.Pool): Promise<SchemaStatus> {
   try {
     const r = await pool.query<{ name: string }>(
       `SELECT name FROM ${MIGRATION_TABLE} ORDER BY name DESC LIMIT 1`,
     );
-    const migration = r.rows[0]?.name ?? null;
-    if (migration && SUPPORTED_MIGRATIONS.has(migration)) return { ok: true, migration };
-    return { ok: false, migration, error: 'unsupported Docmost schema version' };
+    return { ok: true, migration: r.rows[0]?.name ?? null };
   } catch (err) {
     // Never echo driver errors to clients; they may include host names.
     return { ok: false, migration: null, error: `database check failed (${errCode(err)})` };

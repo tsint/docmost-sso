@@ -3,6 +3,20 @@
 import { ANY_DOMAIN } from './claims.js';
 import { checkPath, DEFAULT_RETURN_TO } from './return-to.js';
 
+/**
+ * Default place for the password-login hand-off. The shim serves it, so it sits
+ * under `/sso/` — the only prefix the deployment routes here.
+ */
+export const DEFAULT_PASSWORD_LOGIN_PATH = '/sso/password';
+
+/** Routes the shim already serves; PASSWORD_LOGIN_PATH must not shadow them. */
+const RESERVED_SHIM_PATHS: ReadonlySet<string> = new Set([
+  '/sso/login',
+  '/sso/start',
+  '/sso/callback',
+  '/sso/healthz',
+]);
+
 export interface Config {
   /** Public origin of Docmost and the shim, e.g. https://docs.example.com (no path). */
   appUrl: URL;
@@ -29,6 +43,16 @@ export interface Config {
   providerName: string;
   /** Where people land after sign-in when no particular page was requested. */
   defaultReturnTo: string;
+  /**
+   * Same-origin path that hands the browser to Docmost's own password sign-in,
+   * or null when password sign-in is not offered. Default `/sso/password`.
+   */
+  passwordLoginUrl: string | null;
+  /**
+   * The path on Docmost itself that renders its password sign-in form. Only the
+   * origin matters to the shim; it redirects here. Defaults to `/login`.
+   */
+  docmostLoginPath: string;
 }
 
 const UNIT_MS: Record<string, number> = {
@@ -74,6 +98,60 @@ function parseTrustProxy(v: string | undefined): boolean | string {
     throw new Error('TRUST_PROXY must be addresses/CIDRs/presets or true/false, not a hop count');
   }
   return v;
+}
+
+/**
+ * Where the "use a password instead" link points.
+ *
+ * The link is served by this shim, so it must live under `/sso/` (that is the
+ * only prefix routed here). `checkPath` is deliberately not used: it refuses
+ * `/sso/*` precisely because a *return target* must never bounce back into the
+ * sign-in machinery, whereas this is a route the shim owns.
+ *
+ * `PASSWORD_LOGIN_PATH=` (empty) turns the link off entirely, which is the
+ * right choice when password sign-in is blocked at the proxy on purpose.
+ */
+export function parsePasswordLogin(env: NodeJS.ProcessEnv, appUrl: URL): string | null {
+  const raw = env.PASSWORD_LOGIN_PATH;
+  if (raw === '') return null;
+
+  const value = raw ?? DEFAULT_PASSWORD_LOGIN_PATH;
+  if (!/^\/sso\/[A-Za-z0-9._~-]+$/.test(value)) {
+    throw new Error(
+      'PASSWORD_LOGIN_PATH must be a single path segment under /sso/, e.g. /sso/password',
+    );
+  }
+  if (RESERVED_SHIM_PATHS.has(value)) {
+    throw new Error(`PASSWORD_LOGIN_PATH must not reuse a reserved route (${value})`);
+  }
+  // A path that cannot be its own same-origin request is a configuration error.
+  const resolved = new URL(value, appUrl);
+  if (resolved.origin !== appUrl.origin) {
+    throw new Error('PASSWORD_LOGIN_PATH must be a same-origin path');
+  }
+  return value;
+}
+
+/**
+ * Docmost's own sign-in route (`APP_ROUTE.AUTH.LOGIN`, `/login`).
+ *
+ * Validated here rather than with `checkPath`, which refuses `/login` on
+ * purpose: that rule guards *return targets*, while this is the destination we
+ * deliberately send a signed-out browser to.
+ */
+export function parseDocmostLoginPath(env: NodeJS.ProcessEnv, appUrl: URL): string {
+  const value = env.DOCMOST_LOGIN_PATH || '/login';
+  if (!/^\/[A-Za-z0-9._~/-]*$/.test(value) || value.startsWith('//')) {
+    throw new Error('DOCMOST_LOGIN_PATH must be a same-origin path such as /login');
+  }
+  if (value === '/sso' || value.startsWith('/sso/')) {
+    throw new Error('DOCMOST_LOGIN_PATH must not point back into the shim');
+  }
+  const resolved = new URL(value, appUrl);
+  if (resolved.origin !== appUrl.origin) {
+    throw new Error('DOCMOST_LOGIN_PATH must be a same-origin path');
+  }
+  return value;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -128,6 +206,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error('SSO_DEFAULT_RETURN_TO must be a same-origin path such as /s/general/p/home-abc123');
   }
 
+  const passwordLoginUrl = parsePasswordLogin(env, appUrl);
+  const docmostLoginPath = parseDocmostLoginPath(env, appUrl);
+
   return {
     appUrl,
     appSecret,
@@ -143,5 +224,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oidcAllowInsecure: env.OIDC_ALLOW_INSECURE_ISSUER === 'true',
     providerName: env.SSO_PROVIDER_NAME || 'Google',
     defaultReturnTo,
+    passwordLoginUrl,
+    docmostLoginPath,
   };
 }

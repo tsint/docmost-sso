@@ -10,7 +10,13 @@ import { buildApp, type Deps } from '../../src/server.js';
 const SECRET = 's'.repeat(48);
 
 function setup(
-  over: { claims?: IdClaims; signIn?: (i: SignInInput) => Promise<SignInResult>; schemaOk?: boolean; completeError?: unknown } = {},
+  over: {
+    claims?: IdClaims;
+    signIn?: (i: SignInInput) => Promise<SignInResult>;
+    dbReachable?: boolean;
+    completeError?: unknown;
+    passwordLoginPath?: string;
+  } = {},
 ) {
   const config = loadConfig({
     APP_URL: 'https://docs.example.com/',
@@ -21,6 +27,7 @@ function setup(
     OIDC_CLIENT_SECRET: 'csecret',
     SSO_ALLOWED_DOMAINS: 'example.com',
     SESSION_TTL: '7d',
+    ...(over.passwordLoginPath !== undefined ? { PASSWORD_LOGIN_PATH: over.passwordLoginPath } : {}),
   });
   const logs: Record<string, unknown>[] = [];
   const signIns: SignInInput[] = [];
@@ -55,9 +62,9 @@ function setup(
         };
       },
       async checkSchema() {
-        return over.schemaOk === false
-          ? { ok: false, migration: '29990101T000000-future', error: 'unsupported Docmost schema version' }
-          : { ok: true, migration: '20260904T171920-public-spaces' };
+        return over.dbReachable === false
+          ? { ok: false, migration: null, error: 'database check failed (ECONNREFUSED)' }
+          : { ok: true, migration: '20261129T011117-diagram-attachments' };
       },
     },
     log: (e) => logs.push(e),
@@ -83,11 +90,13 @@ async function startFlow(app: ReturnType<typeof setup>['app'], query = '') {
 }
 
 test('login page shows a button and does not auto-redirect', async () => {
-  const { app } = setup();
+  // Password embed disabled -> plain card with just the provider button.
+  const { app } = setup({ passwordLoginPath: '' });
   const res = await app.inject({ method: 'GET', url: '/sso/login?redirect=/s/x' });
   assert.equal(res.statusCode, 200);
   assert.match(res.body, /Sign in with Google/);
   assert.match(res.body, /href="\/sso\/start\?redirect=%2Fs%2Fx"/);
+  assert.doesNotMatch(res.body, /<iframe/);
   const auto = await app.inject({ method: 'GET', url: '/sso/login?auto=1' });
   assert.equal(auto.statusCode, 302);
   assert.equal(auto.headers.location, '/sso/start');
@@ -189,12 +198,124 @@ test('callback: deactivated user is refused', async () => {
   assert.ok(!cookiesOf(res).some((c) => c.startsWith('authToken=')));
 });
 
-test('unsupported schema: healthz 503 and sign-in refused', async () => {
-  const { app } = setup({ schemaOk: false });
+test('healthz reports the migration and never gates on it', async () => {
+  // A database newer than anything the shim was written against is fine: the
+  // version guard is gone, so sign-in must still be attempted.
+  const { app } = setup();
+  const h = await app.inject({ method: 'GET', url: '/sso/healthz' });
+  assert.equal(h.statusCode, 200);
+  assert.equal(h.json().migration, '20261129T011117-diagram-attachments');
+  const s = await app.inject({ method: 'GET', url: '/sso/start' });
+  assert.equal(s.statusCode, 302);
+});
+
+test('healthz is 503 only when the database is unreachable', async () => {
+  const { app } = setup({ dbReachable: false });
   const h = await app.inject({ method: 'GET', url: '/sso/healthz' });
   assert.equal(h.statusCode, 503);
+  assert.match(h.json().error, /database check failed/);
+  // A database outage still refuses the flow rather than starting half of it.
   const s = await app.inject({ method: 'GET', url: '/sso/start' });
   assert.equal(s.statusCode, 503);
+});
+
+test('password is the default method, SSO is one click away, and the switcher is prominent', async () => {
+  const { app } = setup();
+  const page = await app.inject({ method: 'GET', url: '/sso/login' });
+  // Password is the default: its panel is visible, the SSO panel is hidden.
+  assert.match(page.body, /id="p-password"[^>]*role="tabpanel"[^>]*aria-labelledby="m-password">/);
+  assert.doesNotMatch(page.body, /id="p-password"[^>]*hidden/);
+  assert.match(page.body, /id="p-sso"[^>]*hidden/);
+  assert.match(page.body, /id="m-password"[^>]*aria-selected="true"/);
+  assert.match(page.body, /id="m-sso"[^>]*aria-selected="false"/);
+  // Prominent, centred segmented control rather than a corner link.
+  assert.match(page.body, /class="seg" role="tablist"/);
+  assert.match(page.body, /\.seg button \{[^}]*min-width:148px/);
+  assert.match(page.body, /\.topbar \{[^}]*align-items:center/);
+  assert.match(page.body, /<iframe id="pw-frame" src="\/login\?embed=1"/);
+  // No height/width cap: the form fills the panel instead of being boxed.
+  assert.match(page.body, /\.panel-pw iframe \{ flex:1 1 auto; width:100%; height:100%/);
+  assert.doesNotMatch(page.body, /max-width:460px/);
+  // Signing in must escape the frame, never render the wiki inside it.
+  assert.match(page.body, /window\.location\.replace\(path \+ search\)/);
+  // The SPA navigates without firing load, so the path must also be polled.
+  assert.match(page.body, /setInterval\(check, 250\)/);
+  assert.match(page.headers['content-security-policy'] as string, /frame-src 'self'/);
+  // The page frames another document, so it must not send X-Frame-Options: DENY.
+  assert.equal(page.headers['x-frame-options'], undefined);
+  // It still cannot be framed by anyone else.
+  assert.match(page.headers['content-security-policy'] as string, /frame-ancestors 'none'/);
+
+  // The fallback route still hands the browser over directly.
+  const res = await app.inject({ method: 'GET', url: '/sso/password?redirect=/s/general' });
+  assert.equal(res.statusCode, 302);
+  assert.equal(res.headers.location, '/login?redirect=%2Fs%2Fgeneral');
+
+  const plain = await app.inject({ method: 'GET', url: '/sso/password' });
+  assert.equal(plain.statusCode, 302);
+  assert.equal(plain.headers.location, '/login');
+});
+
+test('error pages keep the strict CSP (no frame-src relaxation)', async () => {
+  const { app } = setup();
+  const res = await app.inject({ method: 'GET', url: '/nope' });
+  assert.equal(res.statusCode, 404);
+  const csp = res.headers['content-security-policy'] as string;
+  assert.doesNotMatch(csp, /frame-src/);
+  assert.match(csp, /default-src 'none'/);
+});
+
+test('PASSWORD_LOGIN_PATH empty: no password tab at all', async () => {
+  const { app } = setup({ passwordLoginPath: '' });
+  const page = await app.inject({ method: 'GET', url: '/sso/login' });
+  assert.doesNotMatch(page.body, /id="tab-password"/);
+  assert.doesNotMatch(page.body, /<iframe/);
+  assert.match(page.body, /Sign in with Google/);
+});
+
+test('password sign-in refuses an off-site redirect target', async () => {
+  const { app } = setup();
+  for (const bad of ['https://evil.example/x', '//evil.example', '/sso/login', '/login']) {
+    const res = await app.inject({ method: 'GET', url: `/sso/password?redirect=${encodeURIComponent(bad)}` });
+    assert.equal(res.statusCode, 302);
+    assert.equal(res.headers.location, '/login', bad);
+  }
+});
+
+test('already signed in: /sso/login redirects away instead of framing the app', async () => {
+  const { app } = setup();
+  const { signAccessToken } = await import('../../src/token.js');
+  const token = await signAccessToken(
+    { userId: 'u-1', email: 'bob@example.com', workspaceId: 'w-1', sessionId: 's1' },
+    SECRET,
+    60_000,
+  );
+  const res = await app.inject({
+    method: 'GET',
+    url: '/sso/login?redirect=/s/general',
+    headers: { cookie: `authToken=${token}` },
+  });
+  assert.equal(res.statusCode, 302);
+  assert.equal(res.headers.location, '/s/general');
+  // No sign-in page at all, so no frame that could show workspace content.
+  assert.equal(res.body, '');
+
+  // A bogus or expired token still shows the page.
+  const bad = await app.inject({
+    method: 'GET',
+    url: '/sso/login',
+    headers: { cookie: 'authToken=not-a-token' },
+  });
+  assert.equal(bad.statusCode, 200);
+
+  // "Sign out" must still reach the page even with a valid cookie.
+  const logout = await app.inject({
+    method: 'GET',
+    url: '/sso/login?logout=1',
+    headers: { cookie: `authToken=${token}` },
+  });
+  assert.equal(logout.statusCode, 200);
+  assert.match(logout.body, /signed out/);
 });
 
 test('errors never leak stack traces', async () => {
@@ -234,5 +355,26 @@ test("SSO_ALLOWED_DOMAINS='*' allows every domain, and only on its own", () => {
   assert.deepEqual(loadConfig({ ...BASE_ENV, SSO_ALLOWED_DOMAINS: ' * ' }).allowedDomains, ['*']);
   for (const bad of ['*,example.com', 'example.com, *']) {
     assert.throws(() => loadConfig({ ...BASE_ENV, SSO_ALLOWED_DOMAINS: bad }), /must be the only entry/, bad);
+  }
+});
+
+test('PASSWORD_LOGIN_PATH defaults to /sso/password and can be turned off', () => {
+  assert.equal(loadConfig(BASE_ENV).passwordLoginUrl, '/sso/password');
+  assert.equal(loadConfig(BASE_ENV).docmostLoginPath, '/login');
+  assert.equal(loadConfig({ ...BASE_ENV, PASSWORD_LOGIN_PATH: '/sso/pw' }).passwordLoginUrl, '/sso/pw');
+  // Empty means "do not offer password sign-in at all".
+  assert.equal(loadConfig({ ...BASE_ENV, PASSWORD_LOGIN_PATH: '' }).passwordLoginUrl, null);
+});
+
+test('PASSWORD_LOGIN_PATH must be a single segment under /sso/ and not a live route', () => {
+  for (const bad of ['/login', '/sso/', '/sso/a/b', 'https://evil.example/sso/password', '/sso/login', '/soo/password']) {
+    assert.throws(() => loadConfig({ ...BASE_ENV, PASSWORD_LOGIN_PATH: bad }), /PASSWORD_LOGIN_PATH/, bad);
+  }
+});
+
+test('DOCMOST_LOGIN_PATH must stay on our origin and out of the shim', () => {
+  assert.equal(loadConfig({ ...BASE_ENV, DOCMOST_LOGIN_PATH: '/signin' }).docmostLoginPath, '/signin');
+  for (const bad of ['https://evil.example/login', '//evil.example', 'login', '/sso/login', '/sso']) {
+    assert.throws(() => loadConfig({ ...BASE_ENV, DOCMOST_LOGIN_PATH: bad }), /DOCMOST_LOGIN_PATH/, bad);
   }
 });

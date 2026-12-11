@@ -29,7 +29,11 @@ services:
       retries: 30
 
   docmost:
-    image: docmost/docmost:0.98.0@sha256:c3bdc84767de0fc9431763523636ddfd783c35c25ef7d4a3c95c064628e78d7a
+    # Tag-pinned, not digest-pinned: this host cannot reach Docker Hub to verify
+    # the 0.98.1 digest, and keeping 0.98.0's digest behind a 0.98.1 tag would
+    # make every pull fail. Re-pin with `docker manifest inspect` (or
+    # `docker pull` + `docker inspect --format '{{index .RepoDigests 0}}'`).
+    image: docmost/docmost:0.98.1
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }

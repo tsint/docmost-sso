@@ -1,5 +1,5 @@
 import { loadConfig } from './config.js';
-import { checkSchema, createPool, signIn, SUPPORTED_MIGRATIONS } from './docmost.js';
+import { checkSchema, createPool, signIn } from './docmost.js';
 import { Oidc } from './oidc.js';
 import { buildApp } from './server.js';
 
@@ -35,17 +35,18 @@ async function main(): Promise<void> {
     log,
   });
 
-  // Version guard at start: report loudly. The shim stays up (so /sso/healthz
-  // can say why) but refuses every sign-in until the schema is supported.
+  // Report the schema version for troubleshooting. This is informational only:
+  // sign-in is never refused on it, so a Docmost upgrade cannot lock people out.
   const schema = await checkSchema(pool);
   log({
     event: 'startup',
-    outcome: schema.ok ? 'ok' : 'schema_unsupported',
+    outcome: schema.ok ? 'ok' : 'db_unavailable',
     migration: schema.migration,
-    ...(schema.ok ? {} : { error: schema.error, supported: [...SUPPORTED_MIGRATIONS] }),
+    ...(schema.ok ? {} : { error: schema.error }),
     appUrl: config.appUrl.origin,
     issuer: config.oidcIssuer,
     allowedDomains: config.allowedDomains,
+    passwordLogin: config.passwordLoginUrl !== null,
     port: config.port,
   });
 

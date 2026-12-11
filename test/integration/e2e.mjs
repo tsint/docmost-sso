@@ -126,9 +126,27 @@ async function main() {
   const adminRow = (await db.query('SELECT id, role FROM users WHERE email = $1', [ADMIN.email])).rows[0];
   assert.equal(adminRow.role, 'owner');
 
-  await scenario('healthz reports the supported migration', async () => {
+  await scenario('healthz reports the migration it found', async () => {
     assert.equal(health.status, 'ok');
-    assert.equal(health.migration, '20261118T230128-base-forms-calendar');
+    // Pinned to the image above so an upgrade is visible here; it is *reported*,
+    // never enforced — sign-in below runs whatever this name happens to be.
+    assert.equal(health.migration, '20261129T011117-diagram-attachments');
+  });
+
+  await scenario('password sign-in is offered and hands the browser to Docmost', async () => {
+    const page = await fetch(`${BASE}/sso/login`);
+    const body = await page.text();
+    assert.match(body, /Sign in with a password/);
+
+    const handoff = await fetch(`${BASE}/sso/password?redirect=/s/general`, { redirect: 'manual' });
+    assert.equal(handoff.status, 302);
+    assert.equal(handoff.headers.get('location'), '/login?redirect=%2Fs%2Fgeneral');
+
+    // Docmost serves its own sign-in page there rather than bouncing back into
+    // the shim. It is a client-side route, so accept any non-redirect success.
+    const form = await fetch(`${BASE}/login`, { redirect: 'manual' });
+    assert.ok(form.status < 400, `expected Docmost's login page, got ${form.status}`);
+    assert.doesNotMatch(String(form.headers.get('location') ?? ''), /^\/sso\//);
   });
 
   let adminToken;
